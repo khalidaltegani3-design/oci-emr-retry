@@ -1,0 +1,93 @@
+name: Retry OCI A1 launch
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  issues: write
+
+concurrency:
+  group: oci-launch
+  cancel-in-progress: false
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SUPPRESS_LABEL_WARNING: "True"
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+    steps:
+      - name: Mask IDs
+        run: |
+          for v in "${{ secrets.OCI_TENANCY }}" "${{ secrets.OCI_USER }}" "${{ secrets.OCI_BOOT_VOLUME }}" "${{ secrets.OCI_SUBNET }}" "${{ secrets.OCI_FINGERPRINT }}"; do echo "::add-mask::$v"; done
+
+      - name: Install OCI CLI
+        run: pip install --quiet oci-cli
+
+      - name: Write OCI config
+        run: |
+          mkdir -p ~/.oci
+          printf '%s\n' "${{ secrets.OCI_KEY }}" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          cat > ~/.oci/config <<CFG
+          [DEFAULT]
+          user=${{ secrets.OCI_USER }}
+          fingerprint=${{ secrets.OCI_FINGERPRINT }}
+          tenancy=${{ secrets.OCI_TENANCY }}
+          region=${{ secrets.OCI_REGION }}
+          key_file=$HOME/.oci/key.pem
+          CFG
+          sed -i 's/^ *//' ~/.oci/config
+          chmod 600 ~/.oci/config
+
+      - name: Try to launch
+        id: launch
+        env:
+          SSH_PUBKEY: ${{ secrets.SSH_PUBKEY }}
+        run: |
+          set -u
+          T="${{ secrets.OCI_TENANCY }}"
+          existing=$(oci compute instance list -c "$T" --display-name emr-demo \
+            --query "length(data[?\"lifecycle-state\"!='TERMINATED' && \"lifecycle-state\"!='TERMINATING'])" --raw-output 2>/dev/null || echo err)
+          if [ "$existing" != "0" ] && [ "$existing" != "err" ] && [ -n "$existing" ]; then
+            echo "emr-demo already exists ($existing), nothing to do"; echo "result=exists" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          set +e
+          OUT=$(oci compute instance launch -c "$T" \
+            --availability-domain "${{ secrets.OCI_AD }}" \
+            --display-name emr-demo --shape VM.Standard.A1.Flex \
+            --shape-config '{"ocpus":2,"memoryInGBs":12}' \
+            --source-boot-volume-id "${{ secrets.OCI_BOOT_VOLUME }}" \
+            --subnet-id "${{ secrets.OCI_SUBNET }}" \
+            --assign-public-ip true \
+            --metadata "{\"ssh_authorized_keys\": \"$SSH_PUBKEY\"}" \
+            --wait-for-state RUNNING --max-wait-seconds 480 2>&1)
+          rc=$?
+          set -e
+          if echo "$OUT" | grep -q '"lifecycle-state": "RUNNING"'; then
+            ID=$(echo "$OUT" | grep -o '"id": "ocid1.instance[^"]*"' | head -1 | cut -d'"' -f4)
+            echo "result=launched" >> "$GITHUB_OUTPUT"; echo "id=$ID" >> "$GITHUB_OUTPUT"
+            echo "Launched"; exit 0
+          fi
+          MSG=$(echo "$OUT" | grep -o '"message": "[^"]*"' | head -1)
+          echo "Not launched (rc=$rc): ${MSG:-$(echo "$OUT" | tail -3)}"
+          if echo "$OUT" | grep -qiE 'capacity|TooManyRequests|429|InternalError|500|timed out|timeout|ServiceUnavailable|503'; then
+            echo "result=retry" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "result=error" >> "$GITHUB_OUTPUT"; exit 1
+
+      - name: Report success and stop schedule
+        if: steps.launch.outputs.result == 'launched' || steps.launch.outputs.result == 'exists'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          T="${{ secrets.OCI_TENANCY }}"
+          ID=$(oci compute instance list -c "$T" --display-name emr-demo --lifecycle-state RUNNING --query 'data[0].id' --raw-output)
+          IP=$(oci compute instance list-vnics --instance-id "$ID" --query 'data[0]."public-ip"' --raw-output)
+          gh issue create -R "$GITHUB_REPOSITORY" --title "Oracle instance emr-demo is running" \
+            --body "The A1 instance launched from the preserved boot volume. Public IP: \`$IP\`. The retry schedule has been disabled."
+          gh workflow disable retry.yml -R "$GITHUB_REPOSITORY"
