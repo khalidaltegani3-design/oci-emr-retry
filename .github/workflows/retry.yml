@@ -60,7 +60,7 @@ jobs:
           OUT=$(oci compute instance launch -c "$T" \
             --availability-domain "${{ secrets.OCI_AD }}" \
             --display-name emr-demo --shape VM.Standard.A1.Flex \
-            --shape-config '{"ocpus":2,"memoryInGBs":12}' \
+            --shape-config '{"ocpus":1,"memoryInGBs":6}' \
             --source-boot-volume-id "${{ secrets.OCI_BOOT_VOLUME }}" \
             --subnet-id "${{ secrets.OCI_SUBNET }}" \
             --assign-public-ip true \
